@@ -1,0 +1,6 @@
+# db config
+config.json
+
+#private data
+auth_info/
+qrcode/
