@@ -1,6 +1,10 @@
 # db config
 config.json
 
-#private data
+# private data
 auth_info/
 qrcode/
+tools/sendData.js
+
+# dependencies
+node_modules/

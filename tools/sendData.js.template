@@ -1,0 +1,38 @@
+const http = require('http');
+function sendDataToServer(data) {
+  // Die Daten, die du senden möchtest
+  const postData = JSON.stringify(data);
+
+  // Die Optionen für die HTTP-Anfrage
+  const options = {
+    hostname: '127.0.0.1', // Die Adresse des Servers, an den die Anfrage gesendet wird
+    port: 44555, // Der Port, auf dem der Server läuft
+    path: '/', // Der Pfad, zu dem die Anfrage gesendet wird
+    method: 'POST', // Die HTTP-Methode
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': postData.length
+    }
+  };
+
+  // Die HTTP-Anfrage erstellen
+  const req = http.request(options, (res) => {
+    console.log(`Statuscode: ${res.statusCode}`);
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => {
+      console.log(`Antwort vom Server: ${chunk}`);
+    });
+  });
+
+  // Wenn ein Fehler bei der Anfrage auftritt
+  req.on('error', (error) => {
+    console.error(`Fehler bei der Anfrage: ${error}`);
+  });
+
+  // Die Daten senden
+  req.write(postData);
+  req.end();
+}
+
+// Exportiere die Funktion, damit sie in anderen Dateien verwendet werden kann
+module.exports = { sendDataToServer };
