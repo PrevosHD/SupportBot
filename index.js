@@ -5,6 +5,7 @@ const QRCode = require('qrcode');
 const fs = require('fs');
 const db = require('./mysql'); // Importiere das MySQL-Modul
 const { sendDataToServer } = require('./tools/sendData.js');
+const axios = require('axios');
 
 // Farbkonstanten für die Konsole
 const RESET = "\x1b[0m";
@@ -73,6 +74,87 @@ function clearBackoff(sessionName) {
   reconnectState.set(sessionName, { attempts: 0, timer: null });
 }
 
+// Bancheck-Funktion
+async function runBancheck(sock) {
+  const SUPPORT_GROUP = '120363134251647634@g.us';
+  const API_DELAY = 3000; // 3 Sekunden zwischen API-Aufrufen
+
+  logInfo('[BANCHECK] Starte Bancheck-Durchlauf...');
+
+  try {
+    const numbers = await db.getBcheckNumbers();
+
+    if (!numbers || numbers.length === 0) {
+      logInfo('[BANCHECK] Keine Nummern in der Datenbank gefunden.');
+      return;
+    }
+
+    logInfo(`[BANCHECK] ${numbers.length} Nummer(n) gefunden. Prüfe nacheinander...`);
+
+    for (const entry of numbers) {
+      const { number, who } = entry;
+
+      try {
+        logInfo(`[BANCHECK] Prüfe Nummer: ${number}...`);
+
+        const response = await axios.get(
+          `https://baron0.com/api/check-number?number=${number}`,
+          { timeout: 10000 } // 10 Sekunden Timeout
+        );
+
+        const sock_data = response.data?.sock;
+
+        if (!sock_data) {
+          logWarn(`[BANCHECK] Keine Daten für Nummer ${number} erhalten.`);
+          await new Promise(resolve => setTimeout(resolve, API_DELAY));
+          continue;
+        }
+
+        const isBanned = sock_data.banned === true;
+        const modBan = sock_data.mod_ban === true;
+
+        logInfo(`[BANCHECK] Nummer ${number} - Banned: ${isBanned}, Mod Ban: ${modBan}`);
+
+        // Wenn NICHT gebannt, Nachricht senden
+        if (!isBanned) {
+          // Konvertiere @c.us zu @s.whatsapp.net
+          const participant = who.replace(/@c\.us$/, '@s.whatsapp.net');
+
+          const message = `── *「 Bancheck 」* ──\n\n` +
+            `Die Rufnummer *${number}* ist unbanned.\n` +
+            `Mod Ban: ${modBan ? 'Ja' : 'Nein'}\n\n` +
+            `@${participant.split('@')[0]}\n` +
+            `_/bancheck check_`;
+
+          await sock.sendMessage(SUPPORT_GROUP, {
+            text: message,
+            mentions: [participant]
+          });
+
+          logSuccess(`[BANCHECK] Nachricht für unbanned Nummer ${number} gesendet.`);
+
+          // Eintrag aus Datenbank löschen
+          await db.deleteBcheckEntry(number);
+          logSuccess(`[BANCHECK] Eintrag für Nummer ${number} aus DB gelöscht.`);
+        }
+
+        // Warte zwischen API-Aufrufen
+        await new Promise(resolve => setTimeout(resolve, API_DELAY));
+
+      } catch (apiError) {
+        logError(`[BANCHECK] Fehler beim Prüfen der Nummer ${number}:`, apiError.message);
+        // Warte auch bei Fehler, um API nicht zu überlasten
+        await new Promise(resolve => setTimeout(resolve, API_DELAY));
+      }
+    }
+
+    logInfo('[BANCHECK] Bancheck-Durchlauf abgeschlossen.');
+
+  } catch (error) {
+    logError('[BANCHECK] Fehler beim Bancheck-Durchlauf:', error);
+  }
+}
+
 async function startBot(sessionName) {
   const startTime = Date.now();
   const readableStartTime = new Date(startTime).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'medium' });
@@ -101,6 +183,8 @@ async function startBot(sessionName) {
   });
 
   let reconnectScheduled = false;
+  let bancheckInterval = null; // Timer für Bancheck
+  let isBotOnline = false; // Status ob Bot online ist
 
   sock.ev.on('creds.update', async () => {
     try {
@@ -129,6 +213,14 @@ async function startBot(sessionName) {
       }
 
       if (connection === 'close') {
+        // Bot ist offline - stoppe Bancheck
+        isBotOnline = false;
+        if (bancheckInterval) {
+          clearInterval(bancheckInterval);
+          bancheckInterval = null;
+          logInfo('[BANCHECK] Bancheck-Timer gestoppt (Verbindung geschlossen).');
+        }
+
         const err = lastDisconnect?.error;
         const code = err?.output?.statusCode || err?.status || err?.code;
         const reasonMsg = err?.message || 'Unbekannt';
@@ -220,6 +312,36 @@ async function startBot(sessionName) {
         const botJid = (sock.user && sock.user.id) ? sock.user.id.split(':')[0] : 'unbekannt';
         logInfo(`Botnummer: ${botJid}`);
         logInfo(`Gesamter Startvorgang dauerte: ${totalStartupDuration} ms`);
+
+        // Bot ist jetzt online - starte Bancheck
+        isBotOnline = true;
+
+        // Stoppe alten Timer falls vorhanden
+        if (bancheckInterval) {
+          clearInterval(bancheckInterval);
+        }
+
+        // Starte Bancheck-Timer (läuft alle 5 Minuten)
+        const BANCHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 Minuten
+        logInfo(`[BANCHECK] Starte Bancheck-Timer (alle ${BANCHECK_INTERVAL_MS / 1000 / 60} Minuten)`);
+
+        // Erster Durchlauf nach 10 Sekunden
+        setTimeout(() => {
+          if (isBotOnline) {
+            runBancheck(sock).catch(err => {
+              logError('[BANCHECK] Fehler beim ersten Bancheck-Durchlauf:', err);
+            });
+          }
+        }, 10000);
+
+        // Dann regelmäßig alle 5 Minuten
+        bancheckInterval = setInterval(() => {
+          if (isBotOnline) {
+            runBancheck(sock).catch(err => {
+              logError('[BANCHECK] Fehler beim Bancheck-Durchlauf:', err);
+            });
+          }
+        }, BANCHECK_INTERVAL_MS);
       }
     } catch (e) {
       logError('Fehler im connection.update-Handler (ignoriert, kein Crash):', e);

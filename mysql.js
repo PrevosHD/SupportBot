@@ -110,10 +110,36 @@ async function getTeamData() {
     }
 }
 
+// Bancheck-Funktionen
+async function getBcheckNumbers() {
+    try {
+        const conn = await connectToDatabase();
+        const [rows] = await conn.execute('SELECT number, who, time FROM bocchibot.bcheck ORDER BY time ASC');
+        return rows;
+    } catch (error) {
+        logErrorMySQL('Fehler beim Abrufen der Bancheck-Nummern.', error.message);
+        throw error;
+    }
+}
+
+async function deleteBcheckEntry(number) {
+    try {
+        const conn = await connectToDatabase();
+        const [result] = await conn.execute('DELETE FROM bocchibot.bcheck WHERE number = ?', [number]);
+        logSuccessMySQL(`Bancheck-Eintrag für Nummer ${number} gelöscht.`);
+        return result;
+    } catch (error) {
+        logErrorMySQL(`Fehler beim Löschen des Bancheck-Eintrags für Nummer ${number}.`, error.message);
+        throw error;
+    }
+}
+
 
 module.exports = {
     connectToDatabase,
     logBotActivity,
     getTeamData, // Die neue Funktion exportieren
     normalizeJid,
+    getBcheckNumbers,
+    deleteBcheckEntry,
 };
