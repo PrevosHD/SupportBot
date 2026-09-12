@@ -101,7 +101,8 @@ async function logBotActivity(logData) {
 async function getTeamData() {
     try {
         const conn = await connectToDatabase();
-        const [rows] = await conn.execute('SELECT * FROM bocchibot.team');
+        // Nutzt die in config.json gesetzte DB (bocchibot2), kein hartes bocchibot-Schema
+        const [rows] = await conn.execute('SELECT * FROM team');
         // logSuccessMySQL('Team-Daten erfolgreich abgerufen.'); // Optional: Erfolgsmeldung
         return rows;
     } catch (error) {
@@ -114,7 +115,7 @@ async function getTeamData() {
 async function getBcheckNumbers() {
     try {
         const conn = await connectToDatabase();
-        const [rows] = await conn.execute('SELECT number, who, time FROM bocchibot.bcheck ORDER BY time ASC');
+        const [rows] = await conn.execute('SELECT number, who, time FROM bcheck ORDER BY time ASC');
         return rows;
     } catch (error) {
         logErrorMySQL('Fehler beim Abrufen der Bancheck-Nummern.', error.message);
@@ -125,7 +126,7 @@ async function getBcheckNumbers() {
 async function deleteBcheckEntry(number) {
     try {
         const conn = await connectToDatabase();
-        const [result] = await conn.execute('DELETE FROM bocchibot.bcheck WHERE number = ?', [number]);
+        const [result] = await conn.execute('DELETE FROM bcheck WHERE number = ?', [number]);
         logSuccessMySQL(`Bancheck-Eintrag für Nummer ${number} gelöscht.`);
         return result;
     } catch (error) {
