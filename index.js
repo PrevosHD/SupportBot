@@ -74,12 +74,47 @@ function clearBackoff(sessionName) {
   reconnectState.set(sessionName, { attempts: 0, timer: null });
 }
 
-// Bancheck-Funktion
-async function runBancheck(sock) {
-  const SUPPORT_GROUP = '120363134251647634@g.us';
-  const API_DELAY = 3000; // 3 Sekunden zwischen API-Aufrufen
+/**
+ * bcheck.bocchi.network liefert je nach Version entweder { sock: { banned, reason, ... } }
+ * oder ein flaches "Enhanced"-JSON ohne sock (nur status/reason/login/...).
+ */
+function bcheckHasNestedSock(data) {
+  return data && typeof data === 'object' && data.sock && typeof data.sock === 'object';
+}
 
-  logInfo('[BANCHECK] Starte Bancheck-Durchlauf...');
+function bcheckSockFromPayload(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (bcheckHasNestedSock(data)) return data.sock;
+  if (!('reason' in data) && !('status' in data) && !('login' in data)) return null;
+  return {
+    is_error_fallback: data.is_error_fallback === true,
+    banned: data.banned === true,
+    reason: data.reason != null ? String(data.reason) : '',
+    violation_type: data.violation_type != null ? String(data.violation_type) : '',
+    perma_ban: data.perma_ban === true,
+    mod_ban: data.mod_ban === true,
+  };
+}
+
+function bcheckUnbanAllowedExplicit(data, legacySock) {
+  if (legacySock) return true;
+  const st = String(data.status || '').toLowerCase();
+  if (['ok', 'success', 'pass'].includes(st)) return true;
+  if (data.banned === false) return true;
+  // Enhanced: reason "incorrect" = Nummer existiert / nicht gebannt
+  const reason = String(data.reason || '').toLowerCase();
+  if (reason.includes('incorrect')) return true;
+  return false;
+}
+
+// Bancheck-Funktion
+async function runBancheck(whatsappSock) {
+  const SUPPORT_GROUP = '120363134251647634@g.us';
+  const API_DELAY = 30000; // 30s zwischen Nummern (1 Request/Nummer)
+  const BCHECK_DEVICE = 'android'; // nur 1 Device – keine 4 parallelen Calls mehr
+
+  const currentTime = new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  logInfo(`[BANCHECK] Starte Bancheck-Durchlauf... (${currentTime})`);
 
   try {
     const numbers = await db.getBcheckNumbers();
@@ -89,62 +124,100 @@ async function runBancheck(sock) {
       return;
     }
 
-    logInfo(`[BANCHECK] ${numbers.length} Nummer(n) gefunden. Prüfe nacheinander...`);
+    logInfo(`[BANCHECK] ${numbers.length} Nummer(n) gefunden. Prüfe nacheinander (1 Request/Nummer)...`);
 
-    for (const entry of numbers) {
-      const { number, who } = entry;
+    for (let i = 0; i < numbers.length; i++) {
+      const { number, who } = numbers[i];
 
       try {
         logInfo(`[BANCHECK] Prüfe Nummer: ${number}...`);
 
-        const response = await axios.get(
-          `https://baron0.com/api/check-number?number=${number}`,
-          { timeout: 10000 } // 10 Sekunden Timeout
-        );
+        const apiRes = await axios.get(
+          `https://bcheck.bocchi.network/check-number?number=${number}&device=${BCHECK_DEVICE}`,
+          { timeout: 10000 }
+        ).catch(() => null);
 
-        const sock_data = response.data?.sock;
-
-        if (!sock_data) {
-          logWarn(`[BANCHECK] Keine Daten für Nummer ${number} erhalten.`);
-          await new Promise(resolve => setTimeout(resolve, API_DELAY));
+        if (!apiRes) {
+          logWarn(`[BANCHECK] Keine Antwort von API für Nummer ${number}.`);
+          if (i < numbers.length - 1) await new Promise(resolve => setTimeout(resolve, API_DELAY));
           continue;
         }
 
-        const isBanned = sock_data.banned === true;
-        const modBan = sock_data.mod_ban === true;
+        const data = apiRes.data || {};
+        const legacySock = bcheckHasNestedSock(data);
+        const sockData = bcheckSockFromPayload(data);
 
-        logInfo(`[BANCHECK] Nummer ${number} - Banned: ${isBanned}, Mod Ban: ${modBan}`);
+        if (!sockData) {
+          logWarn(`[BANCHECK] Keine auswertbaren bcheck-Daten für Nummer ${number}. Überspringe.`);
+          if (i < numbers.length - 1) await new Promise(resolve => setTimeout(resolve, API_DELAY));
+          continue;
+        }
 
-        // Wenn NICHT gebannt, Nachricht senden
-        if (!isBanned) {
-          // Konvertiere @c.us zu @s.whatsapp.net
+        const deviceName = data.wa_old_device_name || sockData.wa_old_device_name || 'unknown';
+
+        const isErrorFallback = sockData.is_error_fallback === true;
+        const isBanned = sockData.banned === true;
+        const reasonText = sockData.reason || '';
+        const violationType = sockData.violation_type || '';
+        const permaban = sockData.perma_ban === true ? 'Ja' : 'Nein';
+        const modban = sockData.mod_ban === true ? 'Ja' : 'Nein';
+
+        // "incorrect" = nicht gebannt (Nummer existiert / registrierbar)
+        // "temporarily_unavailable" = WhatsApp Rate-Limit (kein Existenz-/Ban-Ergebnis)
+        const reasonLower = reasonText.toLowerCase();
+        const isRateLimited = reasonLower.includes('temporarily_unavailable');
+        const retryAfterSec = Number(data.retry_after || sockData.retry_after || 0) || 0;
+
+        const reason = isBanned ? `${reasonText} (${violationType})` : reasonText;
+
+        logInfo(`[BANCHECK] Nummer ${number} - Banned: ${isBanned}, Error Fallback: ${isErrorFallback}, Reason: ${reason}, Permaban: ${permaban}, Mod Ban: ${modban}, Device: ${deviceName}, Rate-Limited: ${isRateLimited}`);
+
+        // Nur als "unbanned" melden wenn:
+        // 1. NICHT gebannt (banned: false bzw. reason incorrect)
+        // 2. KEIN Error-Fallback
+        // 3. KEIN Rate-Limit (temporarily_unavailable)
+        const mayAnnounceUnban =
+          !isBanned && !isErrorFallback && !isRateLimited &&
+          bcheckUnbanAllowedExplicit(data, legacySock);
+
+        if (mayAnnounceUnban) {
           const participant = who.replace(/@c\.us$/, '@s.whatsapp.net');
 
           const message = `── *「 Bancheck 」* ──\n\n` +
             `Die Rufnummer *${number}* ist unbanned.\n` +
-            `Mod Ban: ${modBan ? 'Ja' : 'Nein'}\n\n` +
+            `Permaban: ${permaban}\n` +
+            `Mod Ban: ${modban}\n` +
+            `Device: ${deviceName}\n\n` +
             `@${participant.split('@')[0]}\n` +
             `_/bancheck check_`;
 
-          await sock.sendMessage(SUPPORT_GROUP, {
+          await whatsappSock.sendMessage(SUPPORT_GROUP, {
             text: message,
             mentions: [participant]
           });
 
           logSuccess(`[BANCHECK] Nachricht für unbanned Nummer ${number} gesendet.`);
 
-          // Eintrag aus Datenbank löschen
           await db.deleteBcheckEntry(number);
           logSuccess(`[BANCHECK] Eintrag für Nummer ${number} aus DB gelöscht.`);
+        } else if (isBanned) {
+          logInfo(`[BANCHECK] Nummer ${number} ist noch gebannt. Keine Aktion.`);
+        } else if (isErrorFallback) {
+          logWarn(`[BANCHECK] Nummer ${number} - Error Fallback aktiv. Keine Aktion.`);
+        } else if (isRateLimited) {
+          // Restliche Nummern in diesem Durchlauf überspringen – sonst knallt Rate-Limit weiter
+          const waitHint = retryAfterSec > 0 ? ` (retry_after=${retryAfterSec}s)` : '';
+          logWarn(`[BANCHECK] Nummer ${number} - Rate-Limit (temporarily_unavailable)${waitHint}. Breche Durchlauf ab.`);
+          break;
         }
 
-        // Warte zwischen API-Aufrufen
-        await new Promise(resolve => setTimeout(resolve, API_DELAY));
+        if (i < numbers.length - 1) {
+          await new Promise(resolve => setTimeout(resolve, API_DELAY));
+        }
 
       } catch (apiError) {
         logError(`[BANCHECK] Fehler beim Prüfen der Nummer ${number}:`, apiError.message);
-        // Warte auch bei Fehler, um API nicht zu überlasten
-        await new Promise(resolve => setTimeout(resolve, API_DELAY));
+        if (i < numbers.length - 1) await new Promise(resolve => setTimeout(resolve, API_DELAY));
       }
     }
 
@@ -245,12 +318,15 @@ async function startBot(sessionName) {
           time: Date.now(),
           reason: `${readableReason} - ${reasonMsg}`
         };
-        try {
-          logInfo(`[SUPPORT-BOT] Sende Disconnect-Info an Receiver: ${JSON.stringify(data)}`);
-          sendDataToServer(data);
-        } catch (e) {
-          logError('Fehler beim Senden der Disconnect-Info an Receiver:', e);
-        }
+
+
+        ////! 07.01.2026 aufgrund vom debugging von kebab (v3) deaktiviert
+        // try {
+        //   logInfo(`[SUPPORT-BOT] Sende Disconnect-Info an Receiver: ${JSON.stringify(data)}`);
+        //   sendDataToServer(data);
+        // } catch (e) {
+        //   logError('Fehler beim Senden der Disconnect-Info an Receiver:', e);
+        // }
 
         const isLoggedOut = code === DisconnectReason.loggedOut;
         const isConflict = code === DisconnectReason.connectionReplaced;
@@ -298,12 +374,13 @@ async function startBot(sessionName) {
           time: Date.now(),
           reason: '*V3-Support Online*'
         };
-        try {
-          logInfo(`[SUPPORT-BOT] Sende Connect-Info an Receiver: ${JSON.stringify(data)}`);
-          sendDataToServer(data);
-        } catch (e) {
-          logError('Fehler beim Senden der Connect-Info an Receiver:', e);
-        }
+        ////! 07.01.2026 aufgrund vom debugging von kebab (v3) deaktiviert
+        // try {
+        //   logInfo(`[SUPPORT-BOT] Sende Connect-Info an Receiver: ${JSON.stringify(data)}`);
+        //   sendDataToServer(data);
+        // } catch (e) {
+        //   logError('Fehler beim Senden der Connect-Info an Receiver:', e);
+        // }
         clearBackoff(sessionName);
         const botOnlineTime = Date.now();
         const totalStartupDuration = botOnlineTime - startTime;
@@ -384,6 +461,25 @@ async function startBot(sessionName) {
     return lid || '';                  //ADD
   }
 
+  /** Nach Weiterleitung an FAQ/Fun-Support: optional Reaktion, immer Text-Bestätigung (msg.key, nie msg.messages[0]). */
+  async function confirmSupportForward(chatJid, msg, isFun) {
+    const text = isFun
+      ? 'Erfolgreich in den Fun-Support gesendet!'
+      : 'Erfolgreich in den Support gesendet!';
+    try {
+      if (msg.key) {
+        await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } });
+      }
+    } catch (reactErr) {
+      logWarn('[support] React-Emoji konnte nicht gesetzt werden (möglich bei fehlendem key):', reactErr?.message || reactErr);
+    }
+    try {
+      await sock.sendMessage(chatJid, { text }, { quoted: msg });
+    } catch (confirmErr) {
+      logError('[support] Text-Bestätigung fehlgeschlagen (Gruppenweiterleitung war ggf. trotzdem ok):', confirmErr);
+    }
+  }
+
   // Im messages.upsert:
   sock.ev.on('messages.upsert', async ({ messages, type: updateType }) => {
     try {
@@ -391,8 +487,6 @@ async function startBot(sessionName) {
 
       for (const msg of messages) {
 
-        const messageKey = msg?.messages?.[0]?.key;
-        const remoteJid = messageKey?.remoteJid;
         try {
           if (!msg.message || msg.key.fromMe) continue;
 
@@ -433,6 +527,7 @@ async function startBot(sessionName) {
             const commandName = (command || '').toLowerCase();
             logInfo(`Kommando empfangen: ${commandName} von ${sender} mit Argumenten: ${args.join(' ')}`);
 
+            // ZENTRALE TEAM-PRÜFUNG - Nur Teammitglieder dürfen Befehle ausführen
             let teamDataFromDB;
             let isTeamMember = false;
 
@@ -445,24 +540,23 @@ async function startBot(sessionName) {
               });
             } catch (dbError) {
               logError(`Fehler beim Abrufen der Team-Daten für Berechtigungsprüfung (Sender: ${sender}, Befehl: ${commandName}):`, dbError);
-              await sock.sendMessage(chatJid, { text: 'Ein interner Fehler bei der Berechtigungsprüfung ist aufgetreten. Bitte versuche es später erneut.' }, { quoted: msg }); //ADD
+              // KEINE Nachricht an User - einfach ignorieren
               continue;
             }
 
+            // Wenn NICHT im Team → SOFORT abbrechen, KEINE Reaktion
+            if (!isTeamMember) {
+              logWarn(`Benutzer ${sender} (nicht im Team) versuchte, den Befehl '${commandName}' auszuführen. Ignoriert.`);
+              continue; // Sofort zur nächsten Nachricht
+            }
+
+            // Ab hier: Nur Teammitglieder
             switch (commandName) {
               case 'test':
-                if (!isTeamMember) {
-                  logWarn(`Benutzer ${sender} (nicht im Team) versuchte, den Befehl 'test' auszuführen.`);
-                  break;
-                }
                 await sock.sendMessage(chatJid, { text: 'hallo' }, { quoted: msg }); //ADD
                 break;
 
               case 'ping':
-                if (!isTeamMember) {
-                  logWarn(`Benutzer ${sender} (nicht im Team) versuchte, den Befehl 'ping' auszuführen.`);
-                  break;
-                }
                 {
                   const startTime = Date.now();
                   const sentMsg = await sock.sendMessage(chatJid, { text: 'Pinging...' }, { quoted: msg }); //ADD
@@ -473,10 +567,6 @@ async function startBot(sessionName) {
                 break;
 
               case 'support':
-                if (!isTeamMember) {
-                  logWarn(`Benutzer ${sender} (nicht im Team) versuchte, den Befehl 'support' auszuführen.`);
-                  break;
-                }
                 // Platzhalter für Gruppen-JIDs (ersetze diese mit echten JIDs)
                 const supportReplyGroupId = '491746583474-1630937529@g.us';
                 const funSupportReplyGroupId = '120363155649325558@g.us';
@@ -490,25 +580,14 @@ async function startBot(sessionName) {
                     break;
                   }
                   await sock.sendMessage(supportReplyGroupId, { text: `*「 SUPPORT ANTWORT 」* \n\n${messageText}\n\nEuer/Eure ${msg.pushName}` });
-                  if (messageKey && remoteJid) {
-                    await sock.sendMessage(chatJid, { react: { text: '✅', key: messageKey } });
-                  } else {
-                    await sock.sendMessage(chatJid, { text: `Erfolgreich in den Support gesendet!` }); //ADD
-                  }
+                  await confirmSupportForward(chatJid, msg, false);
                 } else if (subCommand === 'funreply') {
                   if (!messageText) {
                     await sock.sendMessage(chatJid, { text: "Bitte gib einen Antworttext für Fun-Reply an." }, { quoted: msg }); //ADD
                     break;
                   }
                   await sock.sendMessage(funSupportReplyGroupId, { text: `*「 FUNSUPPORT ANTWORT 」* \n\n${messageText}\n\nEuer/Eure ${msg.pushName}` });
-                  // await sock.sendMessage(chatJid, { text: `Erfolgreich in den *FUN*-Support gesendet!` }, { quoted: msg }); //ADD
-
-
-                  if (messageKey && remoteJid) {
-                    await sock.sendMessage(chatJid, { react: { text: '✅', key: messageKey } });
-                  } else {
-                    await sock.sendMessage(chatJid, { text: `Erfolgreich in den Support gesendet!` }); //ADD
-                  }
+                  await confirmSupportForward(chatJid, msg, true);
                 } else {
                   await sock.sendMessage(chatJid, { text: `Bitte wähle aus zwischen: 'reply' oder 'funreply'.` }, { quoted: msg }); //ADD
                   logWarn(`Ungültiger 'support' Sub-Befehl von ${sender}: ${subCommand || 'keiner'}`);
