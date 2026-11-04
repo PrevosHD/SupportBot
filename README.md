@@ -12,6 +12,8 @@ Ein WhatsApp-Bot basierend auf [Baileys](https://github.com/WhiskeySockets/Baile
 - [Bot starten](#-bot-starten)
 - [QR-Code scannen](#-qr-code-scannen)
 - [Verwendung](#-verwendung)
+- [Bancheck](#-bancheck)
+- [Tests](#-tests)
 - [Troubleshooting](#-troubleshooting)
 
 ## ✨ Features
@@ -176,11 +178,51 @@ Der Bot verwendet das Präfix `-` für Commands:
 Der Bot prüft automatisch, ob ein Absender ein Team-Mitglied ist:
 
 ```javascript
-const teamData = await getTeamData();
-const isTeamMember = teamData.some(member => member.lid === senderLid);
+const senderIdentities = getSenderIdentities(msg);
+const allowed = isTeamMember(await db.getTeamData(), senderIdentities);
 ```
 
+WhatsApp adressiert Absender mal per LID, mal per Telefonnummer. Deshalb zählt ein Treffer in `team.lid` oder `team.id` (Telefonnummer als JID, z. B. `4917...@s.whatsapp.net`). Die Logik steht in `team.js`.
+
+## 🚫 Bancheck
+
+Der Bot prüft alle 5 Minuten die Nummern aus der Tabelle `bcheck` über `bcheck.bocchi.network`, pro Nummer eine Anfrage im Abstand von 30 Sekunden. Die Logik steht in `bancheck.js`.
+
+```sql
+CREATE TABLE `bcheck` (
+  `number` VARCHAR(255) NOT NULL PRIMARY KEY,
+  `who` VARCHAR(255) NOT NULL,
+  `time` DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+```
+
+| Ergebnis der API | Woran erkannt | Was der Bot tut |
+|---|---|---|
+| Nicht gebannt | `exist`-Grund `incorrect` oder Status `ok`, ohne Widerspruch | Meldung in die Support-Gruppe, danach Eintrag löschen |
+| Gebannt | `classification.account_banned`, `sock.banned` oder Grund `blocked` | Nichts, nur Log bei Änderung von Code, Grund oder Einspruch |
+| Login gesperrt | `classification.client_login_blocked` oder Code-Grund `blocked` | Nichts, Warnung im Log |
+| Rate-Limit | `temporarily_unavailable` & Co. bei `exist`, oder HTTP 429 | Durchlauf abbrechen, `retry_after` abwarten |
+| Client veraltet | `old_version` | Durchlauf abbrechen, Warnung im Log |
+| API-Fehler | Error-Fallback, HTTP-Fehler, keine Antwort | Nichts, nach 2 Fehlern in Folge Durchlauf abbrechen |
+| Unklar | alles andere, z. B. neue Codes | Nichts, Warnung mit den Rohwerten im Log |
+
+Neue Ban-Codes und Einspruch-Status brauchen keine Code-Änderung, sie werden so übernommen, wie die API sie liefert. Meldet die API „Unbekannter Code“, steht einmal pro Code ein Hinweis im Log. Die Bezeichnung selbst gehört in das Mapping auf dem API-Server.
+
+## 🧪 Tests
+
+```bash
+npm test
+```
+
+Die Tests brauchen weder WhatsApp noch die Datenbank. `test/index.test.js` startet das echte `index.js` mit Attrappen in einem Temp-Verzeichnis, die echte Session in `auth_info/` bleibt unberührt.
+
 ## 🔧 Troubleshooting
+
+### Problem: Log meldet „Eine andere Instanz nutzt Session“ (Code 440)
+**Lösung:**
+- Der Bot läuft vermutlich doppelt, z. B. unter PM2 und zusätzlich per `node index.js`. Prüfe das mit `pm2 ls` und `ps aux | grep index.js` und beende die überzählige Instanz.
+- Die Session bleibt erhalten, der Bot versucht es alle 5 Minuten erneut. Zwei Instanzen werfen sich dabei immer wieder gegenseitig raus.
+
 
 ### Problem: "Konfigurationsdatei nicht gefunden"
 **Lösung:** Erstelle `config.json` aus der Template-Datei (siehe [Konfiguration](#-konfiguration))
