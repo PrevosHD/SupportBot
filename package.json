@@ -2,17 +2,14 @@
   "dependencies": {
     "@whiskeysockets/baileys": "npm:baileys@^7.0.0-rc13",
     "axios": "^1.21.1",
-    "baileys": "^6.7.24",
     "mysql2": "^3.24.6",
-    "os": "^0.1.2",
-    "pino": "^9.7.0",
     "qrcode": "^1.5.4"
   },
   "name": "baileys",
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "node --test --test-timeout=120000 test/team.test.js test/bancheck.test.js test/index.test.js"
+    "test": "node --test --test-timeout=120000 test/team.test.js test/stability.test.js test/bancheck.test.js test/index.test.js"
   },
   "keywords": [],
   "author": "",

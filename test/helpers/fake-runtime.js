@@ -14,6 +14,7 @@ const baileys = {
   isJidGroup: (jid) => typeof jid === 'string' && jid.endsWith('@g.us'),
   fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 0], isLatest: true }),
   fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 0], isLatest: true }),
+  makeCacheableSignalKeyStore: (store) => store,
   useMultiFileAuthState: async (dir) => {
     fs.mkdirSync(dir, { recursive: true });
     return {
@@ -40,7 +41,8 @@ const baileys = {
         report('send', { jid, content });
         return { key: { id: 'fake' } };
       },
-      updateProfileName: async () => {},
+      groupMetadata: async (id) => ({ id, participants: [] }),
+      updateProfileName: async (name) => report('profile-name', { name }),
     };
     sockets.push(sock);
     report('socket-created', { count: sockets.length });

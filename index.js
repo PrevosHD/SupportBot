@@ -1,13 +1,18 @@
+require('./quiet-libsignal').redactSessionDumps(); // vor Baileys laden
+
 // const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, isJidGroup, isLidUser, jidNormalizedUser } = require('@whiskeysockets/baileys');
-const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, isJidGroup /*, isLidUser, jidNormalizedUser*/ } = require('@whiskeysockets/baileys'); //ADD: ungenutzte Exporte auskommentiert
+const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, isJidGroup, makeCacheableSignalKeyStore /*, isLidUser, jidNormalizedUser*/ } = require('@whiskeysockets/baileys'); //ADD: ungenutzte Exporte auskommentiert
 
 const QRCode = require('qrcode');
 const fs = require('fs');
 const db = require('./mysql'); // Importiere das MySQL-Modul
 const { sendDataToServer } = require('./tools/sendData.js');
 const axios = require('axios');
-const { createBancheck /*, buildNtfyPayload, NTFY_URL */ } = require('./bancheck');
+const { createBancheck, NTFY_URL /*, buildNtfyPayload */ } = require('./bancheck');
 const { getSenderIdentities, isTeamMember } = require('./team');
+const { createVersionResolver } = require('./wa-version');
+const { createGroupCache } = require('./group-cache');
+const { createOutageAlert } = require('./outage-alert');
 
 // Farbkonstanten für die Konsole
 const RESET = "\x1b[0m";
@@ -74,6 +79,33 @@ const bancheck = createBancheck({
   //   : undefined,
 });
 
+const waVersion = createVersionResolver({
+  // Zuerst direkt von web.whatsapp.com. Die Baileys-GitHub-Version hinkt hinterher.
+  sources: [() => fetchLatestWaWebVersion(), () => fetchLatestBaileysVersion()],
+  warn: logWarn,
+});
+
+// Ausfall-Alarm per ntfy. Ohne alertNtfyTopic in config.json wird nichts gesendet.
+function readAlertTopic() {
+  try {
+    return String(JSON.parse(fs.readFileSync(`${__dirname}/config.json`, 'utf8')).alertNtfyTopic || '').trim();
+  } catch {
+    return '';
+  }
+}
+const ALERT_TOPIC = process.env.ALERT_NTFY_TOPIC || readAlertTopic();
+const outageAlert = createOutageAlert({
+  send: async (message) => {
+    logWarn(`[ALARM] ${message}`);
+    if (!ALERT_TOPIC) return;
+    await axios.post(NTFY_URL, { topic: ALERT_TOPIC, title: 'Support-Bot', message, priority: 4 }, { timeout: 15_000 });
+  },
+  warn: logWarn,
+});
+
+const PROFILE_NAME = 'Support';
+const VERSION_REJECTED = 405;
+
 // Laufende Schreibvorgänge in auth_info: Beim Beenden wird auf sie gewartet.
 const pendingAuthWrites = new Set();
 function trackAuthWrite(promise) {
@@ -98,6 +130,7 @@ async function shutdown(signal) {
 
   try {
     bancheck.stop();
+    outageAlert.stop();
     for (const sessionName of reconnectState.keys()) clearBackoff(sessionName);
     // end() trennt nur die Verbindung. logout() würde das Gerät bei WhatsApp abmelden.
     try { currentSock?.end(undefined); } catch { }
@@ -163,21 +196,19 @@ async function startBot(sessionName) {
   // Auth (Session speichern/lesen)
   const authPath = `./auth_info/${sessionName}`;
   const { state, saveCreds } = await useMultiFileAuthState(authPath);
-  // Direkt von web.whatsapp.com. Die Baileys-GitHub-Version hinkt hinterher.
-  let { version, isLatest } = await fetchLatestWaWebVersion();
-  if (!isLatest) {
-    logWarn('WhatsApp Web Version nicht ermittelbar, Fallback auf Baileys-Version.');
-    const fallback = await fetchLatestBaileysVersion();
-    version = fallback.version;
-    isLatest = fallback.isLatest;
-  }
-  console.log({ version, isLatest })
+  const version = await waVersion.get();
+  logInfo(`WhatsApp-Web-Version: ${version ? version.join('.') : 'Standard von Baileys'}`);
+  if (shuttingDown) return;
+
+  const cachedKeys = makeCacheableSignalKeyStore(state.keys, silentBaileysLogger);
+  const groupCache = createGroupCache((jid) => sock.groupMetadata(jid));
   const sock = makeWASocket({
     auth: {
       ...state,
-      keys: { ...state.keys, set: (data) => trackAuthWrite(state.keys.set(data)) },
+      keys: { ...cachedKeys, set: (data) => trackAuthWrite(cachedKeys.set(data)) },
     },
-    version,
+    ...(version && { version }),
+    cachedGroupMetadata: groupCache.get,
     logger: silentBaileysLogger,
   });
   currentSock = sock;
@@ -204,6 +235,9 @@ async function startBot(sessionName) {
 
     logInfo(`Geplanter Reconnect in ~${delay} ms`);
   }
+
+  sock.ev.on('group-participants.update', ({ id }) => groupCache.invalidate(id));
+  sock.ev.on('groups.update', (updates) => updates.forEach(({ id }) => groupCache.invalidate(id)));
 
   sock.ev.on('creds.update', async () => {
     try {
@@ -249,6 +283,7 @@ async function startBot(sessionName) {
           515: '515 – Neustart erforderlich',
           411: '411 – Multi-Device Mismatch',
           403: '403 – Zugriff verweigert',
+          405: '405 – WhatsApp-Web-Version abgelehnt',
           503: '503 – Service Unavailable'
         };
 
@@ -272,7 +307,10 @@ async function startBot(sessionName) {
 
         logWarn(`Verbindung geschlossen. Code: ${code} (${readableReason}). Detail: ${reasonMsg}`);
 
+        if (code === VERSION_REJECTED) waVersion.invalidate();
+
         if (code === DisconnectReason.loggedOut) {
+          outageAlert.loggedOut();
           // Von WhatsApp abgemeldet: Die Zugangsdaten sind ungültig, nur ein neuer QR-Scan hilft.
           try {
             fs.rmSync(authPath, { recursive: true, force: true });
@@ -285,8 +323,10 @@ async function startBot(sessionName) {
           // Die Zugangsdaten sind weiter gültig, also nichts löschen und nicht abmelden.
           // Der lange Abstand verhindert, dass sich zwei Instanzen gegenseitig ständig rauswerfen.
           logError(`Eine andere Instanz nutzt Session '${sessionName}'. Läuft der Bot doppelt? Nächster Verbindungsversuch in ${CONFLICT_RETRY_MS / 60_000} Minuten.`);
+          outageAlert.down(readableReason);
           scheduleReconnect(CONFLICT_RETRY_MS);
         } else {
+          outageAlert.down(readableReason);
           scheduleReconnect(getBackoffMs(sessionName));
         }
       }
@@ -311,10 +351,17 @@ async function startBot(sessionName) {
         // Vor dem ersten await: Ein Abbruch währenddessen stoppt den Bancheck so zuverlässig wieder.
         botOnline = true;
         bancheck.start();
-        await sock.updateProfileName('Support')
+        outageAlert.up();
         const botJid = (sock.user && sock.user.id) ? sock.user.id.split(':')[0] : 'unbekannt';
         logInfo(`Botnummer: ${botJid}`);
         logInfo(`Gesamter Startvorgang dauerte: ${totalStartupDuration} ms`);
+        if (sock.user?.name !== PROFILE_NAME) {
+          try {
+            await sock.updateProfileName(PROFILE_NAME);
+          } catch (e) {
+            logWarn('Profilname konnte nicht gesetzt werden:', e.message);
+          }
+        }
       }
     } catch (e) {
       logError('Fehler im connection.update-Handler (ignoriert, kein Crash):', e);
@@ -471,6 +518,7 @@ if (!sessionNameArg) {
 }
 
 (async function boot() {
+  outageAlert.down('Start fehlgeschlagen');
   try {
     await startBot(sessionNameArg);
   } catch (err) {

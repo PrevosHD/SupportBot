@@ -21,7 +21,12 @@ async function startBot(t) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'supportbot-test-'));
   const events = [];
   let output = '';
-  const child = fork(INDEX, [], { cwd, execArgv: ['--require', PRELOAD], silent: true });
+  const child = fork(INDEX, [], {
+    cwd,
+    execArgv: ['--require', PRELOAD],
+    silent: true,
+    env: { ...process.env, ALERT_NTFY_TOPIC: 'test-alarm' },
+  });
   child.on('message', (message) => events.push(message));
   child.stdout.on('data', (chunk) => { output += chunk; });
   child.stderr.on('data', (chunk) => { output += chunk; });
@@ -88,6 +93,17 @@ test('401 Logged Out: Session wird gelöscht und ein neuer QR-Vorgang startet', 
 
   assert.equal(fs.existsSync(path.join(bot.authDir, 'creds.json')), false);
   assert.equal(bot.has('logout'), false);
+  await bot.waitFor(() => bot.has('http-post'), 'Ausfall-Alarm');
+  const { body } = bot.events.find((event) => event.type === 'http-post');
+  assert.equal(body.topic, 'test-alarm');
+  assert.match(body.message, /abgemeldet/);
+});
+
+test('Profilname wird gesetzt, normaler Start löst keinen Alarm aus', async (t) => {
+  const bot = await startBot(t);
+  bot.emit('connection.update', { connection: 'open' });
+  await bot.waitFor(() => bot.has('profile-name'), 'Profilname');
+  assert.equal(bot.has('http-post'), false, 'kein Alarm bei normalem Start');
 });
 
 for (const code of [408, 428, 500, 503, 515]) {

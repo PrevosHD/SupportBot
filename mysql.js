@@ -12,7 +12,7 @@ const GREEN = "\x1b[32m"; // Für Erfolgsmeldungen im MySQL-Modul
 const logErrorMySQL = (message, error) => console.error(`${RED}[MySQL ERROR] ${message}${RESET}`, error || '');
 const logSuccessMySQL = (message) => console.log(`${GREEN}[MySQL SUCCESS] ${message}${RESET}`);
 
-let connection = null; // Modul-Level-Variable für die Singleton-Verbindung
+let pool = null; // Wird beim ersten Zugriff angelegt. Der Pool ersetzt abgerissene Verbindungen selbst.
 
 function normalizeJid(jid) {
     if (!jid || typeof jid !== 'string') return '';
@@ -24,46 +24,42 @@ function normalizeJid(jid) {
     return jid;
 }
 
-async function connectToDatabase() {
-    // Wenn bereits eine Verbindung besteht und aktiv ist, diese zurückgeben
-    if (connection) {
-        try {
-            await connection.ping(); // Teste, ob die Verbindung noch aktiv ist
-            return connection;
-        } catch (pingError) {
-            logErrorMySQL('Bestehende MySQL-Verbindung ist nicht mehr aktiv, versuche neue Verbindung.', pingError.message);
-            connection = null; // Setze die ungültige Verbindung zurück
-        }
+function getPool() {
+    if (pool) return pool;
+
+    const configPath = path.join(__dirname, 'config.json');
+    if (!fs.existsSync(configPath)) {
+        // Wird von startBot in index.js gefangen.
+        throw new Error(`Konfigurationsdatei nicht gefunden: ${configPath}`);
     }
+    const dbConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 
+    pool = mysql.createPool({
+        host: dbConfig.host,
+        user: dbConfig.user,
+        password: dbConfig.password,
+        database: dbConfig.database,
+        connectionLimit: 3,
+        connectTimeout: 10_000,
+        enableKeepAlive: true,
+    });
+    return pool;
+}
+
+/** Prüft, ob die Datenbank erreichbar ist, und gibt den Pool zurück. */
+async function connectToDatabase() {
     try {
-        const configPath = path.join(__dirname, 'config.json');
-        if (!fs.existsSync(configPath)) {
-            // Wirft einen Fehler, wenn config.json nicht existiert.
-            // Dieser Fehler wird von startBot in index.js gefangen.
-            throw new Error(`Konfigurationsdatei nicht gefunden: ${configPath}`);
+        const db = getPool();
+        const conn = await db.getConnection();
+        try {
+            await conn.ping();
+        } finally {
+            conn.release();
         }
-        const configFile = fs.readFileSync(configPath, 'utf8');
-        const dbConfig = JSON.parse(configFile);
-
-        // Erstelle eine neue Verbindung
-        const newConnection = await mysql.createConnection({
-            host: dbConfig.host,
-            user: dbConfig.user,
-            password: dbConfig.password,
-            database: dbConfig.database,
-            // port: dbConfig.port || 3306 // Standard MySQL Port, falls in config.json nicht vorhanden
-        });
-
-        connection = newConnection; // Speichere die neue Verbindung
-        // Die Erfolgsmeldung ("Mit Datenbank verbunden.") wird in index.js geloggt.
-        return connection;
+        return db;
     } catch (err) {
-        // Loggt den Fehler hier und wirft ihn dann weiter,
-        // damit index.js ihn behandeln und eine entsprechende Meldung ausgeben kann.
         logErrorMySQL('Fehlerdetails beim Verbindungsaufbau.', err.message);
-        connection = null; // Stelle sicher, dass bei einem Fehler keine halbe Verbindung gespeichert wird
-        throw err; // Fehler weiterwerfen
+        throw err;
     }
 }
 
@@ -80,7 +76,7 @@ async function logBotActivity(logData) {
     } = logData;
 
     try {
-        const conn = await connectToDatabase();
+        const conn = getPool();
         const sql = `
             INSERT INTO bot_activity_log 
             (session_name, bot_jid, event_type, bot_script_start_time_ms, db_connection_duration_ms, total_startup_duration_ms, outcome, message)
@@ -100,7 +96,7 @@ async function logBotActivity(logData) {
 
 async function getTeamData() {
     try {
-        const conn = await connectToDatabase();
+        const conn = getPool();
         // Nutzt die in config.json gesetzte DB (bocchibot2), kein hartes bocchibot-Schema
         const [rows] = await conn.execute('SELECT * FROM team');
         // logSuccessMySQL('Team-Daten erfolgreich abgerufen.'); // Optional: Erfolgsmeldung
@@ -114,7 +110,7 @@ async function getTeamData() {
 // Bancheck-Funktionen
 async function getBcheckNumbers() {
     try {
-        const conn = await connectToDatabase();
+        const conn = getPool();
         const [rows] = await conn.execute('SELECT number, who, time FROM bcheck ORDER BY time ASC');
         return rows;
     } catch (error) {
@@ -125,7 +121,7 @@ async function getBcheckNumbers() {
 
 async function deleteBcheckEntry(number) {
     try {
-        const conn = await connectToDatabase();
+        const conn = getPool();
         const [result] = await conn.execute('DELETE FROM bcheck WHERE number = ?', [number]);
         logSuccessMySQL(`Bancheck-Eintrag für Nummer ${number} gelöscht.`);
         return result;
@@ -137,7 +133,7 @@ async function deleteBcheckEntry(number) {
 
 // isBocchiBot wird von jedem laufenden kebab-Bot jede Minute gepflegt (sessionId -> botnummer).
 async function getSessionIdForNumber(number) {
-    const conn = await connectToDatabase();
+    const conn = getPool();
     const [rows] = await conn.execute(
         'SELECT id FROM isBocchiBot WHERE botnummer = ? ORDER BY timestamp DESC LIMIT 1',
         [`${number}@s.whatsapp.net`]

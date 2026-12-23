@@ -67,6 +67,10 @@ Bearbeite `config.json` mit deinen Datenbank-Zugangsdaten:
 }
 ```
 
+### Ausfall-Alarm (optional)
+
+Mit `"alertNtfyTopic": "dein-geheimer-topic"` in `config.json` meldet der Bot per [ntfy](https://ntfy.sh), wenn WhatsApp ihn abgemeldet hat, wenn er länger als 15 Minuten offline ist und wenn er wieder online ist. Ohne den Eintrag wird nichts gesendet. Topics auf ntfy.sh sind öffentlich lesbar, wähle also einen nicht erratbaren Namen.
+
 ### 2. Server-Konfiguration (optional)
 
 Falls du Daten an einen externen Server senden möchtest:
