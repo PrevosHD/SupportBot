@@ -1,21 +1,23 @@
 {
   "dependencies": {
-    "@whiskeysockets/baileys": "github:nvngroup/Baileys#master",
-    "axios": "^1.13.2",
-    "baileys": "^6.7.18",
-    "mysql2": "^3.14.1",
-    "os": "^0.1.2",
-    "pino": "^9.7.0",
+    "@whiskeysockets/baileys": "npm:baileys@^7.0.0-rc13",
+    "axios": "^1.21.1",
+    "mysql2": "^3.24.6",
     "qrcode": "^1.5.4"
   },
   "name": "baileys",
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test --test-timeout=120000 test/team.test.js test/stability.test.js test/bancheck.test.js test/index.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": ""
+  "description": "",
+  "overrides": {
+    "protobufjs@6": "6.11.6",
+    "ws": "^8.23.1",
+    "sharp": "^0.35.5"
+  }
 }
