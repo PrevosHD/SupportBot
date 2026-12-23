@@ -13,6 +13,7 @@ const baileys = {
   DisconnectReason: { loggedOut: 401, connectionReplaced: 440, connectionLost: 408, restartRequired: 515 },
   isJidGroup: (jid) => typeof jid === 'string' && jid.endsWith('@g.us'),
   fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 0], isLatest: true }),
+  fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 0], isLatest: true }),
   useMultiFileAuthState: async (dir) => {
     fs.mkdirSync(dir, { recursive: true });
     return {
@@ -61,7 +62,10 @@ const replacements = {
   '@whiskeysockets/baileys': baileys,
   './mysql': database,
   './tools/sendData.js': { sendDataToServer: () => {} },
-  axios: { get: async () => { throw new Error('Kein HTTP im Test'); } },
+  axios: {
+    get: async () => { throw new Error('Kein HTTP im Test'); },
+    post: async (url, body) => { report('http-post', { url, body }); return { status: 200 }; },
+  },
 };
 
 const originalLoad = Module._load;

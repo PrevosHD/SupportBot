@@ -135,6 +135,16 @@ async function deleteBcheckEntry(number) {
     }
 }
 
+// isBocchiBot wird von jedem laufenden kebab-Bot jede Minute gepflegt (sessionId -> botnummer).
+async function getSessionIdForNumber(number) {
+    const conn = await connectToDatabase();
+    const [rows] = await conn.execute(
+        'SELECT id FROM isBocchiBot WHERE botnummer = ? ORDER BY timestamp DESC LIMIT 1',
+        [`${number}@s.whatsapp.net`]
+    );
+    return rows[0]?.id || null;
+}
+
 
 module.exports = {
     connectToDatabase,
@@ -143,4 +153,5 @@ module.exports = {
     normalizeJid,
     getBcheckNumbers,
     deleteBcheckEntry,
+    getSessionIdForNumber,
 };

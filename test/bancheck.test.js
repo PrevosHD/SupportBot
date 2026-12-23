@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createBancheck, classifyResponse, parseRetryAfter, VERDICT, API_URL, SUPPORT_GROUP } = require('../bancheck');
+const { createBancheck, classifyResponse, parseRetryAfter, buildNtfyPayload, VERDICT, API_URL, SUPPORT_GROUP } = require('../bancheck');
 
 const TOKEN = 'GEHEIMES-APPEAL-TOKEN';
 
@@ -114,14 +114,19 @@ test('parseRetryAfter versteht Sekunden und HTTP-Datum und ignoriert Unsinn', ()
 });
 
 /** Baut einen Bancheck mit Attrappen. responses: je Nummer eine Antwort, eine Liste oder eine Funktion. */
-function setup({ rows, responses = {}, send, deleteEntry, online = () => true, options = {} }) {
-  const calls = { api: [], sent: [], deleted: [], logs: [] };
+function setup({ rows, responses = {}, send, deleteEntry, notify, sessions = {}, online = () => true, options = {} }) {
+  const calls = { api: [], sent: [], deleted: [], logs: [], notified: [] };
   let currentRows = rows;
   const logger = (level) => (...args) => calls.logs.push({ level, text: args.join(' ') });
 
   const bancheck = createBancheck({
     db: {
       getBcheckNumbers: async () => currentRows,
+      getSessionIdForNumber: async (number) => {
+        const value = sessions[number];
+        if (value instanceof Error) throw value;
+        return value || null;
+      },
       deleteBcheckEntry: deleteEntry || (async (number) => {
         calls.deleted.push(number);
         currentRows = currentRows.filter((row) => row.number !== number);
@@ -139,6 +144,7 @@ function setup({ rows, responses = {}, send, deleteEntry, online = () => true, o
     },
     send: send || (async (jid, content) => { calls.sent.push({ jid, content }); }),
     isOnline: online,
+    notify: notify === null ? undefined : notify || (async (...args) => { calls.notified.push(args); }),
     log: { info: logger('info'), success: logger('success'), warn: logger('warn'), error: logger('error') },
     options: { delayMs: 0, operationTimeoutMs: 200, requestTimeoutMs: 200, ...options },
   });
@@ -175,7 +181,7 @@ test('entbannte Nummer: Nachricht unverändert in die Support-Gruppe, Eintrag ge
   assert.deepEqual(calls.sent[0].content.mentions, ['491@s.whatsapp.net']);
   assert.equal(
     calls.sent[0].content.text,
-    '── *「 Bancheck 」* ──\n\nDie Rufnummer *491* ist unbanned.\nPermaban: Nein\nMod Ban: Nein\nDevice: unknown\n\n@491\n_/bancheck check_'
+    '── *「 Bancheck 」* ──\n\nDie Rufnummer *491* ist unbanned.\nPermaban: Nein\nMod Ban: Nein\n\n@491\n_/bancheck check_'
   );
   assert.deepEqual(calls.deleted, ['491']);
 });
@@ -460,4 +466,77 @@ test('Entfernte Nummern werden vergessen, ein erneuter Eintrag wird wieder gelog
   setRows([row('491')]);
   await bancheck.run();
   assert.equal(calls.logs.filter((entry) => entry.text.includes('Nummer 491: gebannt')).length, 2);
+});
+
+test('ntfy: Format mit Session und Gerät', () => {
+  const payload = buildNtfyPayload('topic-x', '491', { sessionId: 'Zombay_1', device: 'Pixel 7' });
+  assert.deepEqual(payload, {
+    topic: 'topic-x',
+    title: 'Entbannt: 491 (Zombay_1)',
+    message: 'Rufnummer 491 ist entbannt.\nSession: Zombay_1\nGerät (wa_old): Pixel 7',
+    tags: ['white_check_mark'],
+    priority: 4,
+  });
+});
+
+test('ntfy: ohne Session und ohne Gerät nur die Rufnummer', () => {
+  const payload = buildNtfyPayload('t', '491', { device: 'unknown' }, { test: true });
+  assert.equal(payload.title, '[TEST] Entbannt: 491');
+  assert.equal(payload.message, 'Rufnummer 491 ist entbannt.');
+});
+
+test('wa_old_device_name wird auch aus code und exist gelesen', () => {
+  assert.equal(classifyResponse(notBannedResponse({ code: { wa_old_device_name: 'iPhone' } })).device, 'iPhone');
+  assert.equal(classifyResponse(notBannedResponse()).device, 'unknown');
+});
+
+test('Session aus der DB steht in der Gruppennachricht und im ntfy', async () => {
+  const { bancheck, calls } = setup({ rows: [row('491')], responses: { 491: notBannedResponse() }, sessions: { 491: 'Zombay_1' } });
+  await bancheck.run();
+  assert.match(calls.sent[0].content.text, /ist unbanned\.\nSession: Zombay_1\nPermaban/);
+  assert.equal(calls.notified[0][1].sessionId, 'Zombay_1');
+});
+
+test('bekanntes Gerät steht in der Gruppennachricht', async () => {
+  const { bancheck, calls } = setup({ rows: [row('491')], responses: { 491: notBannedResponse({ wa_old_device_name: 'iPhone' }) } });
+  await bancheck.run();
+  assert.match(calls.sent[0].content.text, /Mod Ban: Nein\nDevice: iPhone\n\n@491/);
+});
+
+test('Session-Abfrage scheitert: Meldung geht ohne Session raus', async () => {
+  const { bancheck, calls } = setup({ rows: [row('491')], responses: { 491: notBannedResponse() }, sessions: { 491: new Error('DB weg') } });
+  await bancheck.run();
+  assert.equal(calls.sent.length, 1);
+  assert.doesNotMatch(calls.sent[0].content.text, /Session/);
+  assert.deepEqual(calls.deleted, ['491']);
+});
+
+test('ntfy: entbannte Nummer löst genau einen Push aus, gebannte keinen', async () => {
+  const { bancheck, calls } = setup({
+    rows: [row('491', '4955@c.us'), row('492')],
+    responses: { 491: notBannedResponse(), 492: REAL_BANNED_RESPONSE },
+  });
+  await bancheck.run();
+  assert.equal(calls.notified.length, 1);
+  assert.equal(calls.notified[0][0], '491');
+});
+
+test('ntfy schlägt fehl: Gruppennachricht und Löschen laufen trotzdem, nichts doppelt', async () => {
+  const { bancheck, calls } = setup({
+    rows: [row('491')],
+    responses: { 491: notBannedResponse() },
+    notify: async () => { throw new Error('ntfy down'); },
+  });
+  await bancheck.run();
+  await bancheck.run();
+  assert.equal(calls.sent.length, 1);
+  assert.deepEqual(calls.deleted, ['491']);
+  assert.match(logText(calls), /ntfy für Nummer 491 nicht gesendet/);
+});
+
+test('ohne ntfy (kein Topic) läuft der Bancheck wie bisher', async () => {
+  const { bancheck, calls } = setup({ rows: [row('491')], responses: { 491: notBannedResponse() }, notify: null });
+  await bancheck.run();
+  assert.equal(calls.sent.length, 1);
+  assert.deepEqual(calls.deleted, ['491']);
 });

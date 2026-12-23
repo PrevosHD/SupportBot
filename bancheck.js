@@ -4,9 +4,10 @@
 // DB-Eintrag gelöscht. Alles Unklare, auch jeder neue Code der API, führt nur zu einem Log-Eintrag
 // und wird beim nächsten Durchlauf erneut geprüft.
 
-const API_URL = 'https://bcheck.bocchi.network/check-number';
+const API_URL = 'http://127.0.0.1:47281/check-number';
 const API_DEVICE = 'android';
 const SUPPORT_GROUP = '120363134251647634@g.us';
+const NTFY_URL = 'https://ntfy.sh';
 
 const DEFAULTS = {
   delayMs: 30_000, // Abstand zwischen zwei Nummern (1 Request pro Nummer)
@@ -74,7 +75,8 @@ function readFields(data) {
     banCode: firstText(sock.violation_type, data.violation_type, exist.violation_type),
     permaBan: sock.perma_ban === true || data.perma_ban === true,
     modBan: sock.mod_ban === true || data.mod_ban === true,
-    device: firstText(data.wa_old_device_name, sock.wa_old_device_name) || 'unknown',
+    device: firstText(data.wa_old_device_name, sock.wa_old_device_name, objectOrEmpty(data.code).wa_old_device_name,
+      objectOrEmpty(data.exist).wa_old_device_name) || 'unknown',
     appealStatus: firstText(appeal.status, data.appeal_status, sock.appeal_status),
     banTimeIso: firstText(appeal.ban_time_iso, data.ban_time_iso, sock.ban_time_iso),
     retryAfterSec: parseRetryAfter(data.retry_after ?? code.retry_after ?? waits.retry_after ?? sock.retry_after),
@@ -147,11 +149,26 @@ const statusKey = (result) =>
 function buildUnbanMessage(number, participant, result) {
   return `── *「 Bancheck 」* ──\n\n` +
     `Die Rufnummer *${number}* ist unbanned.\n` +
+    (result.sessionId ? `Session: ${result.sessionId}\n` : '') +
     `Permaban: ${result.permaBan ? 'Ja' : 'Nein'}\n` +
     `Mod Ban: ${result.modBan ? 'Ja' : 'Nein'}\n` +
-    `Device: ${result.device}\n\n` +
+    (result.device && result.device !== 'unknown' ? `Device: ${result.device}\n` : '') + '\n' +
     `@${participant.split('@')[0]}\n` +
     `_/bancheck check_`;
+}
+
+/** ntfy-Push als JSON-Body: Header können nur ASCII, so bleiben Umlaute und Emojis heil. */
+function buildNtfyPayload(topic, number, result, { test = false } = {}) {
+  const lines = [`Rufnummer ${number} ist entbannt.`];
+  if (result.sessionId) lines.push(`Session: ${result.sessionId}`);
+  if (result.device && result.device !== 'unknown') lines.push(`Gerät (wa_old): ${result.device}`);
+  return {
+    topic,
+    title: `${test ? '[TEST] ' : ''}Entbannt: ${number}${result.sessionId ? ` (${result.sessionId})` : ''}`,
+    message: lines.join('\n'),
+    tags: ['white_check_mark'],
+    priority: 4,
+  };
 }
 
 function withTimeout(promise, ms, label) {
@@ -165,14 +182,15 @@ function withTimeout(promise, ms, label) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * @param db         getBcheckNumbers() und deleteBcheckEntry(number)
+ * @param db         getBcheckNumbers(), deleteBcheckEntry(number), optional getSessionIdForNumber(number)
  * @param http       axios-kompatibel, nur get(url, config)
  * @param send       (jid, content) => Promise, sendet über den aktuellen Socket
  * @param isOnline   () => boolean
+ * @param notify     optional (number, result) => Promise, z. B. ntfy-Push
  * @param log        { info, success, warn, error }
  * @param options    überschreibt DEFAULTS
  */
-function createBancheck({ db, http, send, isOnline, log, options = {} }) {
+function createBancheck({ db, http, send, isOnline, log, notify, options = {} }) {
   const config = { ...DEFAULTS, ...options };
 
   const lastStatus = new Map(); // number -> statusKey
@@ -249,8 +267,20 @@ function createBancheck({ db, http, send, isOnline, log, options = {} }) {
     }
   }
 
-  async function announceUnban({ number, who }, result) {
+  /** Nur Zusatzinfo: Fehlt sie oder hängt die DB, geht die Meldung ohne Session raus. */
+  async function lookupSessionId(number) {
+    if (!db.getSessionIdForNumber) return null;
+    try {
+      return await withTimeout(db.getSessionIdForNumber(number), config.operationTimeoutMs, 'Session-Abfrage');
+    } catch (err) {
+      log.warn(`[BANCHECK] Session für Nummer ${number} nicht ermittelt:`, err.message);
+      return null;
+    }
+  }
+
+  async function announceUnban({ number, who }, checkResult) {
     const participant = String(who).replace(/@c\.us$/, '@s.whatsapp.net');
+    const result = { ...checkResult, sessionId: await lookupSessionId(number) };
     await withTimeout(
       send(SUPPORT_GROUP, { text: buildUnbanMessage(number, participant, result), mentions: [participant] }),
       config.operationTimeoutMs,
@@ -258,6 +288,15 @@ function createBancheck({ db, http, send, isOnline, log, options = {} }) {
     );
     log.success(`[BANCHECK] Nachricht für unbanned Nummer ${number} gesendet.`);
     announcedAwaitingDelete.add(number); // Ab jetzt nie wieder senden, auch wenn das Löschen scheitert
+    if (notify) {
+      // Der Push ist nur Zusatz: Scheitert er, wird trotzdem gelöscht und nichts doppelt gemeldet.
+      try {
+        await withTimeout(notify(number, result), config.operationTimeoutMs, 'ntfy');
+        log.success(`[BANCHECK] ntfy für Nummer ${number} gesendet.`);
+      } catch (err) {
+        log.warn(`[BANCHECK] ntfy für Nummer ${number} nicht gesendet:`, err.message);
+      }
+    }
     await removeEntry(number);
   }
 
@@ -400,4 +439,4 @@ function createBancheck({ db, http, send, isOnline, log, options = {} }) {
   return { run, start, stop };
 }
 
-module.exports = { createBancheck, classifyResponse, parseRetryAfter, VERDICT, API_URL, SUPPORT_GROUP };
+module.exports = { createBancheck, classifyResponse, parseRetryAfter, buildNtfyPayload, VERDICT, API_URL, SUPPORT_GROUP, NTFY_URL };

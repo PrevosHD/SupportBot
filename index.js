@@ -1,12 +1,12 @@
 // const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, isJidGroup, isLidUser, jidNormalizedUser } = require('@whiskeysockets/baileys');
-const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, isJidGroup /*, isLidUser, jidNormalizedUser*/ } = require('@whiskeysockets/baileys'); //ADD: ungenutzte Exporte auskommentiert
+const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, isJidGroup /*, isLidUser, jidNormalizedUser*/ } = require('@whiskeysockets/baileys'); //ADD: ungenutzte Exporte auskommentiert
 
 const QRCode = require('qrcode');
 const fs = require('fs');
 const db = require('./mysql'); // Importiere das MySQL-Modul
 const { sendDataToServer } = require('./tools/sendData.js');
 const axios = require('axios');
-const { createBancheck } = require('./bancheck');
+const { createBancheck /*, buildNtfyPayload, NTFY_URL */ } = require('./bancheck');
 const { getSenderIdentities, isTeamMember } = require('./team');
 
 // Farbkonstanten für die Konsole
@@ -52,12 +52,26 @@ let currentSock = null;
 let botOnline = false;
 let shuttingDown = false;
 
+// ntfy bei Entbannung: aus — übernimmt eigenständige Bcheck-app (pm2 Bcheck-app).
+// function readNtfyTopic() {
+//   try {
+//     return String(JSON.parse(fs.readFileSync(`${__dirname}/config.json`, 'utf8')).ntfyTopic || '').trim();
+//   } catch {
+//     return '';
+//   }
+// }
+// const NTFY_TOPIC = readNtfyTopic();
+// const sendNtfy = (payload) => axios.post(NTFY_URL, payload, { timeout: 15_000 });
+
 const bancheck = createBancheck({
   db,
   http: axios,
   send: (jid, content) => currentSock.sendMessage(jid, content),
   isOnline: () => botOnline,
   log: { info: logInfo, success: logSuccess, warn: logWarn, error: logError },
+  // notify: NTFY_TOPIC
+  //   ? (number, result) => sendNtfy(buildNtfyPayload(NTFY_TOPIC, number, result))
+  //   : undefined,
 });
 
 // Laufende Schreibvorgänge in auth_info: Beim Beenden wird auf sie gewartet.
@@ -149,7 +163,14 @@ async function startBot(sessionName) {
   // Auth (Session speichern/lesen)
   const authPath = `./auth_info/${sessionName}`;
   const { state, saveCreds } = await useMultiFileAuthState(authPath);
-  const { version, isLatest } = await fetchLatestBaileysVersion();
+  // Direkt von web.whatsapp.com. Die Baileys-GitHub-Version hinkt hinterher.
+  let { version, isLatest } = await fetchLatestWaWebVersion();
+  if (!isLatest) {
+    logWarn('WhatsApp Web Version nicht ermittelbar, Fallback auf Baileys-Version.');
+    const fallback = await fetchLatestBaileysVersion();
+    version = fallback.version;
+    isLatest = fallback.isLatest;
+  }
   console.log({ version, isLatest })
   const sock = makeWASocket({
     auth: {

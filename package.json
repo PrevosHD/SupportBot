@@ -1,9 +1,9 @@
 {
   "dependencies": {
-    "@whiskeysockets/baileys": "github:nvngroup/Baileys#master",
-    "axios": "^1.13.2",
-    "baileys": "^6.7.18",
-    "mysql2": "^3.14.1",
+    "@whiskeysockets/baileys": "npm:baileys@^7.0.0-rc13",
+    "axios": "^1.21.1",
+    "baileys": "^6.7.24",
+    "mysql2": "^3.24.6",
     "os": "^0.1.2",
     "pino": "^9.7.0",
     "qrcode": "^1.5.4"
@@ -17,5 +17,10 @@
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": ""
+  "description": "",
+  "overrides": {
+    "protobufjs@6": "6.11.6",
+    "ws": "^8.23.1",
+    "sharp": "^0.35.5"
+  }
 }

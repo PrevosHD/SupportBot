@@ -166,3 +166,4 @@ test('logWarn gibt die Fehlerdetails aus dem zweiten Argument aus', async (t) =>
   await bot.waitFor(() => replies(bot).length === 2, 'Weiterleitung und Bestätigung');
   assert.match(bot.output(), /React-Emoji konnte nicht gesetzt werden.*Reaktion fehlgeschlagen \(Test\)/);
 });
+
