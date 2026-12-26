@@ -35,6 +35,7 @@ const logMessage = (direction, from, type, content) => console.log(`${GREEN}[MSG
 const DEBUG_JID = process.env.DEBUG_JID === '1';
 
 const silentBaileysLogger = {
+  level: 'silent', // Pflicht ab Baileys 7.1, sonst bricht die Verbindung beim Entschlüsseln ab
   debug: () => { },
   info: () => { },
   warn: () => { },

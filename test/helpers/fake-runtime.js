@@ -26,7 +26,7 @@ const baileys = {
       },
     };
   },
-  makeWASocket: () => {
+  makeWASocket: ({ logger }) => {
     const ev = new EventEmitter();
     const sock = {
       ev,
@@ -45,7 +45,7 @@ const baileys = {
       updateProfileName: async (name) => report('profile-name', { name }),
     };
     sockets.push(sock);
-    report('socket-created', { count: sockets.length });
+    report('socket-created', { count: sockets.length, logLevel: logger.level, childLogLevel: logger.child().level });
     return sock;
   },
 };

@@ -71,6 +71,14 @@ function groupMessage(key, text) {
   };
 }
 
+test('Logger hat ein level, sonst bricht Baileys ab 7.1 beim Entschlüsseln ab', async (t) => {
+  const bot = await startBot(t);
+  await bot.waitFor(() => bot.has('socket-created'), 'Socket');
+  const created = bot.events.find((event) => event.type === 'socket-created');
+  assert.equal(created.logLevel, 'silent');
+  assert.equal(created.childLogLevel, 'silent');
+});
+
 test('440 Connection Replaced: Session bleibt erhalten, kein Logout, kein sofortiger Reconnect', async (t) => {
   const bot = await startBot(t);
   fs.writeFileSync(path.join(bot.authDir, 'creds.json'), 'gueltig');
